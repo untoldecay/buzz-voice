@@ -20,5 +20,5 @@ In Buzz 1.0: **Settings → Plugins → Manage plugins → Add → Add from Git*
 
 - `src/`: the plugin (text, audio, engines, speaker, Settings UI). `npm run build` bundles it, with the English worker inlined, into `plugin/plugin.js`, the one file Buzz loads.
 - `vendor/tiny-voca-js/`: tiny-voca's plain-JS engine, unchanged (Apache-2.0, see `SOURCE.md`).
-- `server/`: the voice server (Python, tiny-voca French with eSpeak NG), packaged for Cloudron. `POST /v1/speak {text, voice, speed}` answers `{format: "wav", audio: base64}`; `GET /v1/voices`; `GET /v1/models/tiny-voca-js.gguf`. Limits: 1500 characters, 60 requests a minute per address, a short queue.
+- `server/`: the voice server (Python, tiny-voca French with eSpeak NG), packaged for Cloudron. `POST /v1/speak {text, voice, speed}` answers `{format: "wav", audio: base64}`; `GET /v1/voices`; `GET /v1/models/tiny-voca-js.gguf`. Limits: 1500 characters; 60 requests a minute per address (the one Cloudron's proxy writes) and 600 in all; 6 English model downloads an hour per address; a queue of 6.
 - Tests: `npm test` (put `tiny-voca-js.gguf` in `.models/` to include the real English model).

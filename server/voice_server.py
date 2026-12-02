@@ -7,8 +7,8 @@ GET  /v1/models/tiny-voca-js.gguf                            -> the English mode
 GET  /healthz
 
 Audio is made on request and never stored; texts are not logged. Limits: text
-length, requests per minute per address, and a short queue (one synthesis at a
-time, the model is small).
+length, requests per minute per address and in all, English model downloads per
+hour per address, and a short queue (one synthesis at a time, the model is small).
 """
 import base64
 import io
@@ -31,6 +31,8 @@ ENGLISH = os.environ.get("VOICE_ENGLISH_MODEL", "/app/code/models/tiny-voca-js.g
 PORT = int(os.environ.get("PORT", "8000"))
 MAX_CHARS = int(os.environ.get("VOICE_MAX_CHARS", "1500"))
 PER_MINUTE = int(os.environ.get("VOICE_PER_MINUTE", "60"))
+ALL_PER_MINUTE = int(os.environ.get("VOICE_ALL_PER_MINUTE", "600"))
+MODEL_PER_HOUR = int(os.environ.get("VOICE_MODEL_PER_HOUR", "6"))
 MAX_WAITING = int(os.environ.get("VOICE_MAX_WAITING", "6"))
 DEFAULT_VOICE = os.environ.get("VOICE_DEFAULT", "F1")
 
@@ -44,18 +46,19 @@ hits = defaultdict(deque)
 hits_lock = threading.Lock()
 
 
-def allowed(address):
+def allowed(key, limit, window):
+    """At most `limit` hits per `window` seconds for `key`."""
     now = time.monotonic()
     with hits_lock:
-        q = hits[address]
-        while q and now - q[0] > 60:
+        q = hits[key]
+        while q and now - q[0] > window:
             q.popleft()
-        if len(q) >= PER_MINUTE:
+        if len(q) >= limit:
             return False
         q.append(now)
         if len(hits) > 10000:
-            for key in [k for k, v in hits.items() if not v]:
-                del hits[key]
+            for k in [k for k, v in hits.items() if not v]:
+                del hits[k]
         return True
 
 
@@ -84,7 +87,10 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def client(self):
-        return (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
+        """The caller's address: the last X-Forwarded-For entry, the one Cloudron's
+        proxy wrote. Earlier entries come from the caller and can be anything."""
+        forwarded = [a.strip() for a in (self.headers.get("X-Forwarded-For") or "").split(",") if a.strip()]
+        return forwarded[-1] if forwarded else self.client_address[0]
 
     def send(self, status, body=b"", kind="application/json", extra=None):
         self.send_response(status)
@@ -106,6 +112,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/v1/voices":
             return self.send(HTTPStatus.OK, json.dumps({"voices": VOICES, "default": DEFAULT_VOICE, "language": "fr"}).encode())
         if self.path == "/v1/models/tiny-voca-js.gguf" and os.path.exists(ENGLISH):
+            if not allowed(("model", self.client()), MODEL_PER_HOUR, 3600):
+                return self.error(HTTPStatus.TOO_MANY_REQUESTS, "the English model was just downloaded, try later")
             with open(ENGLISH, "rb") as f:
                 return self.send(HTTPStatus.OK, f.read(), "application/octet-stream")
         self.error(HTTPStatus.NOT_FOUND, "not found")
@@ -115,7 +123,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path != "/v1/speak":
             return self.error(HTTPStatus.NOT_FOUND, "not found")
-        if not allowed(self.client()):
+        if not allowed(("speak", self.client()), PER_MINUTE, 60) or not allowed("speak-all", ALL_PER_MINUTE, 60):
             return self.error(HTTPStatus.TOO_MANY_REQUESTS, "too many requests, wait a minute")
         try:
             size = int(self.headers.get("Content-Length") or 0)

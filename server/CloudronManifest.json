@@ -4,7 +4,7 @@
   "author": "decaylab",
   "description": "French text to speech for the Buzz Voice plugin (tiny-voca, eSpeak NG). Makes audio on request and stores nothing. Also serves the English model the plugin runs on the Mac.",
   "tagline": "Text to speech for Buzz",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "healthCheckPath": "/healthz",
   "httpPort": 8000,
   "memoryLimit": 1073741824,
