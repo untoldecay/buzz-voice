@@ -2,5 +2,8 @@
   "id": "untoldecay.voice",
   "name": "Voice",
   "apiVersion": 1,
-  "description": "Reads messages aloud with your Mac's voices: a play button on each message, Stop beside its time."
+  "description": "Reads messages aloud: Tiny Voca voices for French (voice server) and English (on this Mac), Mac voices as a fallback.",
+  "host": {
+    "networkOrigins": ["https://voice.decaylab.com"]
+  }
 }
