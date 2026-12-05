@@ -1,8 +1,16 @@
-"""Voice server: French text to speech with tiny-voca (ymelka/tiny-voca-french).
+"""Voice server: French and English text to speech with tiny-voca.
 
-POST /v1/speak  {"text": "...", "voice": "F1", "speed": 1.0}  -> {"format": "wav", "audio": base64}
+French: ymelka/tiny-voca-french (PyTorch, eSpeak NG). English: tiny-voca's plain-JS engine, the one
+the plugin runs on the Mac, in a node helper (english.mjs).
+
+POST /v1/speak  {"text": "...", "voice": "F1", "speed": 1.0}  -> {"format": "wav", "audio": base64,
+                                                                  "lang": "fr", "voice": "F1"}
                 (JSON, as Buzz plugins read POST answers as text; WAV is 16-bit, 24 kHz)
-GET  /v1/voices                                              -> {"voices": [...], "default": "..."}
+                The text is cleaned of Markdown and links. A voice picks its language (French:
+                F1 M1 GF2 NM SW; English: F2 M2). With no voice, or "auto", the language is guessed
+                from the text; "voice_fr" / "voice_en" then pick each language's voice.
+GET  /v1/voices                                              -> {"voices": [...], "default": "...",
+                                                                 "english": {"voices", "default"}}
 GET  /v1/models/tiny-voca-js.gguf                            -> the English model the plugin runs itself
 GET  /healthz
 
@@ -14,6 +22,9 @@ import base64
 import io
 import json
 import os
+import re
+import subprocess
+import sys
 import threading
 import time
 import wave
@@ -23,8 +34,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import torch
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # text_rules, under python -I
+
 from tiny_voca.infer import load_model, speak_text
 from tiny_voca.text import NothingToPronounce
+
+from text_rules import clean_text, detect_lang
 
 MODEL = os.environ.get("VOICE_MODEL", "/app/code/models/tiny-voca-french.pt")
 ENGLISH = os.environ.get("VOICE_ENGLISH_MODEL", "/app/code/models/tiny-voca-js.gguf")
@@ -35,6 +50,9 @@ ALL_PER_MINUTE = int(os.environ.get("VOICE_ALL_PER_MINUTE", "600"))
 MODEL_PER_HOUR = int(os.environ.get("VOICE_MODEL_PER_HOUR", "6"))
 MAX_WAITING = int(os.environ.get("VOICE_MAX_WAITING", "6"))
 DEFAULT_VOICE = os.environ.get("VOICE_DEFAULT", "F1")
+DEFAULT_ENGLISH = os.environ.get("VOICE_DEFAULT_ENGLISH", "F2")
+NODE = os.environ.get("VOICE_NODE", "node")
+HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "english.mjs")
 
 torch.set_num_threads(int(os.environ.get("VOICE_THREADS", "2")))
 model = load_model(MODEL)
@@ -79,6 +97,66 @@ def synthesize(text, voice, speed):
     return wav_bytes(audio)
 
 
+class English:
+    """The node helper, started once and again if it dies. One request at a time."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc = None
+        self.voices = []
+        self.start()
+
+    def start(self):
+        self.proc = subprocess.Popen([NODE, HELPER, ENGLISH], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        hello = json.loads(self.proc.stdout.readline() or "{}")
+        if not hello.get("ready"):
+            raise RuntimeError("the English helper did not start")
+        self.voices = hello["voices"]
+
+    def synthesize(self, text, voice, speed):
+        with self.lock:
+            if self.proc.poll() is not None:
+                self.start()
+            self.proc.stdin.write(json.dumps({"text": text, "voice": voice, "speed": speed}) + "\n")
+            line = self.proc.stdout.readline()
+        if not line:
+            raise RuntimeError("the English helper stopped")
+        answer = json.loads(line)
+        if "error" in answer:
+            raise RuntimeError(answer["error"])
+        pcm = base64.b64decode(answer["pcm"])
+        if not pcm:
+            raise NothingToPronounce("nothing to pronounce")
+        out = io.BytesIO()
+        with wave.open(out, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(int(answer["rate"]))
+            w.writeframes(pcm)
+        return out.getvalue()
+
+
+english = English()
+ENGLISH_VOICES = english.voices
+
+def choose(body, text):
+    """(lang, voice, error) from the request: a voice picks its language, else the text does."""
+    voice = str(body.get("voice") or "auto")
+    if voice in VOICES:
+        return "fr", voice, None
+    if voice in ENGLISH_VOICES:
+        return "en", voice, None
+    if voice != "auto":
+        return None, None, f"voice must be auto or one of {VOICES + ENGLISH_VOICES}"
+    lang = body.get("lang") if body.get("lang") in ("fr", "en") else detect_lang(text)
+    voices, default = (VOICES, DEFAULT_VOICE) if lang == "fr" else (ENGLISH_VOICES, DEFAULT_ENGLISH)
+    picked = str(body.get(f"voice_{lang}") or default)
+    if picked not in voices:
+        return None, None, f"voice_{lang} must be one of {voices}"
+    return lang, picked, None
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "buzz-voice"
     sys_version = ""
@@ -110,7 +188,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/healthz":
             return self.send(HTTPStatus.OK, b'{"ok":true}')
         if self.path == "/v1/voices":
-            return self.send(HTTPStatus.OK, json.dumps({"voices": VOICES, "default": DEFAULT_VOICE, "language": "fr"}).encode())
+            return self.send(HTTPStatus.OK, json.dumps({"voices": VOICES, "default": DEFAULT_VOICE, "language": "fr",
+                                                        "english": {"voices": ENGLISH_VOICES, "default": DEFAULT_ENGLISH}}).encode())
         if self.path == "/v1/models/tiny-voca-js.gguf" and os.path.exists(ENGLISH):
             if not allowed(("model", self.client()), MODEL_PER_HOUR, 3600):
                 return self.error(HTTPStatus.TOO_MANY_REQUESTS, "the English model was just downloaded, try later")
@@ -130,30 +209,37 @@ class Handler(BaseHTTPRequestHandler):
             if size <= 0 or size > MAX_CHARS * 6 + 200:
                 return self.error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"send at most {MAX_CHARS} characters")
             body = json.loads(self.rfile.read(size))
-            text = str(body.get("text", "")).strip()
-            voice = str(body.get("voice") or DEFAULT_VOICE)
+            raw = str(body.get("text", "")).strip()
             speed = float(body.get("speed", 1.0))
         except (ValueError, TypeError, AttributeError):
             return self.error(HTTPStatus.BAD_REQUEST, "expected JSON {text, voice, speed}")
-        if not text or len(text) > MAX_CHARS:
+        if not raw or len(raw) > MAX_CHARS:
             return self.error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"send 1 to {MAX_CHARS} characters")
-        if voice not in VOICES:
-            return self.error(HTTPStatus.BAD_REQUEST, f"voice must be one of {VOICES}")
+        text = clean_text(raw)
+        lang, voice, problem = choose(body, text)
+        if problem:
+            return self.error(HTTPStatus.BAD_REQUEST, problem)
+        if lang == "fr":
+            text = re.sub(r"\blink\b", "lien", text)
+        if not text:
+            return self.error(HTTPStatus.UNPROCESSABLE_ENTITY, "nothing to pronounce")
         speed = min(max(speed, 0.5), 2.0)
         if not waiting.acquire(blocking=False):
             return self.error(HTTPStatus.SERVICE_UNAVAILABLE, "busy, try again")
         try:
-            audio = synthesize(text, voice, speed)
+            audio = synthesize(text, voice, speed) if lang == "fr" else english.synthesize(text, voice, speed)
         except NothingToPronounce:
             return self.error(HTTPStatus.UNPROCESSABLE_ENTITY, "nothing to pronounce")
         except Exception as e:  # noqa: BLE001 - one bad text must not stop the server
             return self.error(HTTPStatus.INTERNAL_SERVER_ERROR, type(e).__name__)
         finally:
             waiting.release()
-        self.send(HTTPStatus.OK, json.dumps({"format": "wav", "audio": base64.b64encode(audio).decode()}).encode())
+        self.send(HTTPStatus.OK, json.dumps({"format": "wav", "audio": base64.b64encode(audio).decode(),
+                                             "lang": lang, "voice": voice}).encode())
 
 
 if __name__ == "__main__":
     synthesize("Prêt.", DEFAULT_VOICE if DEFAULT_VOICE in VOICES else VOICES[0], 1.0)  # warm up
-    print(f"voice server on :{PORT}, voices {VOICES}", flush=True)
+    english.synthesize("Ready.", DEFAULT_ENGLISH, 1.0)
+    print(f"voice server on :{PORT}, voices {VOICES} and {ENGLISH_VOICES}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

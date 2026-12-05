@@ -1,5 +1,7 @@
-# Voice server for the Buzz Voice plugin, packaged for Cloudron.
+# Voice server for the Buzz Voice plugin, packaged for Cloudron. Build from the repository root:
+#   docker build -f server/Dockerfile -t <image> .
 # French: tiny-voca French branch (yoch/tiny-voca, Apache-2.0) with eSpeak NG as its phonemizer.
+# English: the plugin's engine (vendor/tiny-voca-js, Apache-2.0) run by the base image's node.
 # Everything is pinned: base image digest, torch, the code commit and the model files' sha256.
 FROM cloudron/base:5.0.0@sha256:04fd70dbd8ad6149c19de39e35718e024417c3e01dc9c6637eaf4a41ec4e596c
 
@@ -21,8 +23,11 @@ RUN mkdir -p /app/code/models && cd /app/code/models \
  && echo "2b6a78c4226211f6ac5c78d69f1aacfcb4f07bf6ad6b3508f501acc01450a0d4  tiny-voca-french.pt" | sha256sum -c - \
  && echo "8436ad1c9b57c3533c925588a1b3563f906079a89c081ac0bec9f31ad6e28653  tiny-voca-js.gguf" | sha256sum -c -
 
-COPY voice_server.py /app/code/voice_server.py
+COPY package.json /app/code/package.json
+COPY vendor/tiny-voca-js /app/code/vendor/tiny-voca-js
+COPY server/voice_server.py server/text_rules.py server/english.mjs /app/code/server/
 ENV PORT=8000 PYTHONDONTWRITEBYTECODE=1 HOME=/tmp
 EXPOSE 8000
 USER cloudron
-CMD ["/app/code/venv/bin/python", "-I", "/app/code/voice_server.py"]
+ENV VOICE_ENGLISH_MODEL=/app/code/models/tiny-voca-js.gguf
+CMD ["/app/code/venv/bin/python", "-I", "/app/code/server/voice_server.py"]
