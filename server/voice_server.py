@@ -44,7 +44,7 @@ from text_rules import clean_text, detect_lang
 MODEL = os.environ.get("VOICE_MODEL", "/app/code/models/tiny-voca-french.pt")
 ENGLISH = os.environ.get("VOICE_ENGLISH_MODEL", "/app/code/models/tiny-voca-js.gguf")
 PORT = int(os.environ.get("PORT", "8000"))
-MAX_CHARS = int(os.environ.get("VOICE_MAX_CHARS", "1500"))
+MAX_CHARS = int(os.environ.get("VOICE_MAX_CHARS", "20000"))
 PER_MINUTE = int(os.environ.get("VOICE_PER_MINUTE", "60"))
 ALL_PER_MINUTE = int(os.environ.get("VOICE_ALL_PER_MINUTE", "600"))
 MODEL_PER_HOUR = int(os.environ.get("VOICE_MODEL_PER_HOUR", "6"))
