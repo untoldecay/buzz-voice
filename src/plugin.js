@@ -1,9 +1,10 @@
 // Voice: a Buzz 1.0 plugin that reads messages aloud.
 //
-// A speaker button on each message (hover toolbar and menu). French is read by
-// Tiny Voca on the voice server (voice.decaylab.com, audio made on request,
-// never stored); English by Tiny Voca on this computer, in a Web Worker; the
-// Mac's own voices are the fallback. Settings → Voice picks engines, voices and
+// A speaker button on each message (hover toolbar and menu). Fastest: French is
+// read by Tiny Voca on the voice server (voice.decaylab.com, audio made on
+// request, never stored), English by Tiny Voca on this computer, in a Web
+// Worker. Best quality: Kokoro on the voice server, for both. The Mac's own
+// voices are the fallback. Settings → Voice picks quality, engines, voices and
 // speed. Built into plugin/plugin.js by build.mjs.
 
 import { createPlayer } from "./audio.js";
@@ -31,8 +32,10 @@ export function apply(ctx) {
 
   const request = (options) => ctx.host.request(options);
   const model = englishModelLoader(ctx.host.requestBytes ? (options) => ctx.host.requestBytes(options) : undefined);
+  const server = serverEngine(request);
   const engines = {
-    fr: serverEngine(request),
+    fr: server,
+    best: server,
     en: localEngine({ workerSource: WORKER_SOURCE, loadModel: () => model.load() }),
     mac: macEngine(synth),
   };

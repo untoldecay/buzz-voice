@@ -1,7 +1,7 @@
 // The plugin's interface, drawn with Buzz's own controls (the optional `ui`
 // service) and its settings classes, so it looks like the rest of Settings.
 
-import { ENGLISH_MODEL, ENGLISH_VOICES, FRENCH_VOICES, voicesReady } from "./engines.js";
+import { BEST_VOICES, ENGLISH_MODEL, ENGLISH_VOICES, FRENCH_VOICES, voicesReady } from "./engines.js";
 
 const SPEEDS = [0.8, 0.9, 1, 1.1, 1.25, 1.5];
 const speedLabel = (rate) => (rate === 1 ? "Normal" : `${rate}×`);
@@ -128,6 +128,36 @@ export function settingsCard(React, { ui, speaker, getSettings, setSettings, eng
     );
   };
 
+  /** Two or three exclusive choices, styled as Buzz's segmented tabs (the ui service has no such control). */
+  const segmented = (label, value, options, onChange) =>
+    h(
+      "div",
+      { "data-buzz-ui": "", className: "buzz-tabs", "data-variant": "segmented", "data-size": "sm" },
+      h(
+        "div",
+        { className: "buzz-tabs-list", role: "radiogroup", "aria-label": label },
+        ...options.map((o) => {
+          const on = o.id === value;
+          return h(
+            "button",
+            {
+              key: o.id,
+              type: "button",
+              role: "radio",
+              "aria-checked": on,
+              className: "buzz-tabs-tab",
+              "data-selected": on ? "" : undefined,
+              onClick: () => onChange(o.id),
+              style: on
+                ? { background: "var(--surface-control-selected)", boxShadow: "var(--shadow-xs)", whiteSpace: "nowrap" }
+                : { whiteSpace: "nowrap" },
+            },
+            o.label,
+          );
+        }),
+      ),
+    );
+
   const toggle = (label, checked, onChange) =>
     ui?.Switch
       ? h(ui.Switch, { "aria-label": label, checked, onCheckedChange: onChange })
@@ -198,8 +228,12 @@ export function settingsCard(React, { ui, speaker, getSettings, setSettings, eng
       error: `Couldn't start: ${english.message}`,
     }[english.state];
 
-    const language = (lang, title, tinyLabel, voices, status, sample, extraRow) => {
+    const best = s.quality === "best";
+    const language = (lang, title, fastLabel, fastVoices, fastStatus, sample, extraRow) => {
       const tiny = s[lang].engine === "tiny";
+      const status = best ? serverStatus : fastStatus;
+      const voices = best ? BEST_VOICES[lang] : fastVoices;
+      const voiceKey = best ? "best" : "voice";
       return group(
         title,
         row(
@@ -209,7 +243,7 @@ export function settingsCard(React, { ui, speaker, getSettings, setSettings, eng
             `${title} engine`,
             s[lang].engine,
             [
-              { id: "tiny", label: tinyLabel },
+              { id: "tiny", label: best ? "Kokoro · server" : fastLabel },
               { id: "mac", label: "Mac voices" },
             ],
             (engine) => setLang(lang, { engine }),
@@ -217,14 +251,14 @@ export function settingsCard(React, { ui, speaker, getSettings, setSettings, eng
           "engine",
         ),
         tiny
-          ? row("Voice", null, choice(`${title} voice`, s[lang].voice, voices, (voice) => setLang(lang, { voice })), "voice")
+          ? row("Voice", null, choice(`${title} voice`, s[lang][voiceKey], voices, (v) => setLang(lang, { [voiceKey]: v })), "voice")
           : row(
               "Voice",
               "Better voices: System Settings → Accessibility → Spoken Content → Manage Voices.",
               choice(`${title} Mac voice`, s[lang].macVoice, macOptions(lang), (macVoice) => setLang(lang, { macVoice })),
               "mac-voice",
             ),
-        tiny ? extraRow : null,
+        tiny && !best ? extraRow : null,
         row(
           "Try it",
           null,
@@ -238,6 +272,20 @@ export function settingsCard(React, { ui, speaker, getSettings, setSettings, eng
       "section",
       { "aria-label": "Voice settings", className: "grid", style: { gap: "var(--space-section-gap, 24px)" } },
       header("Voice", "Read messages aloud. Hover a message and press the speaker, or pick Read aloud in its menu."),
+      group(
+        "Quality",
+        row(
+          "Voices",
+          best
+            ? "Kokoro, made by the voice server for both languages. Clearer, but reading starts a few seconds later."
+            : "Tiny Voca. Reading starts at once; English is made on this Mac.",
+          segmented("Voice quality", s.quality, [
+            { id: "fast", label: "Fastest" },
+            { id: "best", label: "Best quality" },
+          ], (quality) => change({ ...s, quality })),
+          "quality",
+        ),
+      ),
       language(
         "fr",
         "French",
@@ -268,7 +316,7 @@ export function settingsCard(React, { ui, speaker, getSettings, setSettings, eng
           "speed",
         ),
         row(
-          "Use Mac voices when Tiny Voca can't play",
+          "Use Mac voices when the voice can't play",
           "For example when the voice server is out of reach.",
           toggle("Use Mac voices as a fallback", s.fallback, (fallback) => change({ ...s, fallback })),
           "fallback",
@@ -278,7 +326,7 @@ export function settingsCard(React, { ui, speaker, getSettings, setSettings, eng
       h(
         "p",
         { className: "text-caption text-subtle m-0" },
-        "Recent clips stay in memory so a replay starts at once; nothing is written to disk except the English voice model.",
+        "Recent clips stay in memory so a replay starts at once; nothing is written to disk except the Fastest English voice model.",
       ),
     );
   };

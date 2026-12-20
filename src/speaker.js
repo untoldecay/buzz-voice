@@ -6,10 +6,11 @@ const STORE_KEY = "untoldecay.voice:settings";
 const CACHE_SIZE = 30;
 
 export const DEFAULTS = {
+  quality: "fast", // "fast": Tiny Voca; "best": Kokoro on the voice server
   rate: 1,
   fallback: true,
-  fr: { engine: "tiny", voice: "F1", macVoice: "" },
-  en: { engine: "tiny", voice: "F2", macVoice: "" },
+  fr: { engine: "tiny", voice: "F1", best: "ff_siwis", macVoice: "" },
+  en: { engine: "tiny", voice: "F2", best: "af_heart", macVoice: "" },
 };
 
 /** Saved settings over the defaults; v0.1's `voices` become the Mac voices. */
@@ -21,6 +22,7 @@ export function normalizeSettings(saved) {
     ...(s[code] && typeof s[code] === "object" ? s[code] : {}),
   });
   return {
+    quality: s.quality === "best" ? "best" : DEFAULTS.quality,
     rate: typeof s.rate === "number" ? s.rate : DEFAULTS.rate,
     fallback: typeof s.fallback === "boolean" ? s.fallback : DEFAULTS.fallback,
     fr: lang("fr"),
@@ -45,7 +47,8 @@ export function saveSettings(settings, storage = globalThis.localStorage) {
 }
 
 /**
- * engines: { fr, en, mac }, where fr and en hand audio to `play` and mac speaks itself.
+ * engines: { fr, en, best, mac }, where fr, en and best (Kokoro, both languages) hand audio to `play`
+ * and mac speaks itself.
  * Recent clips stay in memory (never on disk) so a replay starts at once.
  */
 export function createSpeaker({ engines, player, settings, fallbackLang = "en" }) {
@@ -99,21 +102,24 @@ export function createSpeaker({ engines, player, settings, fallbackLang = "en" }
     const lang = forced ?? detectLang(text, fallbackLang);
     const s = settings();
     const choice = s[lang] ?? s.en;
+    const best = s.quality === "best";
+    const engine = best ? engines.best : engines[lang];
+    const voice = best ? choice.best : choice.voice;
     const mac = () =>
       engines.mac.read(text, { lang, voiceURI: choice.macVoice, speed: s.rate }, { signal, onStart: playing });
 
     try {
-      if (choice.engine !== "tiny" || !engines[lang]) {
+      if (choice.engine !== "tiny" || !engine) {
         await mac();
       } else {
-        const key = [lang, choice.voice, s.rate, text].join("\u0000");
+        const key = [lang, voice, s.rate, text].join("\u0000");
         const saved = cache.get(key);
         if (saved) {
           saved.forEach(([audio, rate]) => player.enqueue(audio, rate, playing));
         } else {
           const clip = [];
           try {
-            await engines[lang].read(text, { voice: choice.voice, speed: s.rate }, {
+            await engine.read(text, { voice, speed: s.rate }, {
               signal,
               play: (audio, rate) => {
                 clip.push([audio, rate]);

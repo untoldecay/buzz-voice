@@ -24,6 +24,19 @@ export const ENGLISH_VOICES = [
   { id: "F2", label: "Female · F2" },
   { id: "M2", label: "Male · M2" },
 ];
+/** Best quality: Kokoro's voices, made by the voice server for both languages. */
+export const BEST_VOICES = {
+  fr: [{ id: "ff_siwis", label: "Femme · Siwis" }],
+  en: [
+    { id: "af_heart", label: "Female · Heart (US)" },
+    { id: "af_bella", label: "Female · Bella (US)" },
+    { id: "bf_emma", label: "Female · Emma (UK)" },
+    { id: "am_michael", label: "Male · Michael (US)" },
+    { id: "am_fenrir", label: "Male · Fenrir (US)" },
+  ],
+};
+
+const FIRST = 90; // characters in the first piece sent to the server
 
 function serverError(response) {
   try {
@@ -33,11 +46,14 @@ function serverError(response) {
   }
 }
 
-/** French, made by the voice server one sentence group at a time. */
+/** Voices made by the voice server (French, and Best quality), one sentence group at a time. */
 export function serverEngine(request, origin = SERVER) {
   return {
     async read(text, { voice, speed }, { play, signal }) {
-      for (const piece of chunks(text)) {
+      // A short first piece, so reading starts sooner; the next ones are made while it plays.
+      const pieces = chunks(text);
+      if (pieces[0]?.length > FIRST) pieces.splice(0, 1, ...chunks(pieces[0], FIRST));
+      for (const piece of pieces) {
         if (signal.aborted) return;
         const response = await request({
           url: origin + "/v1/speak",

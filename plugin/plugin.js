@@ -146,6 +146,17 @@ var ENGLISH_VOICES = [
   { id: "F2", label: "Female \xB7 F2" },
   { id: "M2", label: "Male \xB7 M2" }
 ];
+var BEST_VOICES = {
+  fr: [{ id: "ff_siwis", label: "Femme \xB7 Siwis" }],
+  en: [
+    { id: "af_heart", label: "Female \xB7 Heart (US)" },
+    { id: "af_bella", label: "Female \xB7 Bella (US)" },
+    { id: "bf_emma", label: "Female \xB7 Emma (UK)" },
+    { id: "am_michael", label: "Male \xB7 Michael (US)" },
+    { id: "am_fenrir", label: "Male \xB7 Fenrir (US)" }
+  ]
+};
+var FIRST = 90;
 function serverError(response) {
   try {
     return JSON.parse(response.body).error || `voice server answered ${response.status}`;
@@ -156,7 +167,9 @@ function serverError(response) {
 function serverEngine(request, origin = SERVER) {
   return {
     async read(text, { voice, speed }, { play, signal }) {
-      for (const piece of chunks(text)) {
+      const pieces = chunks(text);
+      if (pieces[0]?.length > FIRST) pieces.splice(0, 1, ...chunks(pieces[0], FIRST));
+      for (const piece of pieces) {
         if (signal.aborted) return;
         const response = await request({
           url: origin + "/v1/speak",
@@ -352,10 +365,12 @@ function englishModelLoader(requestBytes, model = ENGLISH_MODEL) {
 var STORE_KEY = "untoldecay.voice:settings";
 var CACHE_SIZE = 30;
 var DEFAULTS = {
+  quality: "fast",
+  // "fast": Tiny Voca; "best": Kokoro on the voice server
   rate: 1,
   fallback: true,
-  fr: { engine: "tiny", voice: "F1", macVoice: "" },
-  en: { engine: "tiny", voice: "F2", macVoice: "" }
+  fr: { engine: "tiny", voice: "F1", best: "ff_siwis", macVoice: "" },
+  en: { engine: "tiny", voice: "F2", best: "af_heart", macVoice: "" }
 };
 function normalizeSettings(saved) {
   const s = saved && typeof saved === "object" ? saved : {};
@@ -365,6 +380,7 @@ function normalizeSettings(saved) {
     ...s[code] && typeof s[code] === "object" ? s[code] : {}
   });
   return {
+    quality: s.quality === "best" ? "best" : DEFAULTS.quality,
     rate: typeof s.rate === "number" ? s.rate : DEFAULTS.rate,
     fallback: typeof s.fallback === "boolean" ? s.fallback : DEFAULTS.fallback,
     fr: lang("fr"),
@@ -431,19 +447,22 @@ function createSpeaker({ engines, player, settings, fallbackLang = "en" }) {
     const lang = forced ?? detectLang(text, fallbackLang);
     const s = settings();
     const choice = s[lang] ?? s.en;
+    const best = s.quality === "best";
+    const engine = best ? engines.best : engines[lang];
+    const voice = best ? choice.best : choice.voice;
     const mac = () => engines.mac.read(text, { lang, voiceURI: choice.macVoice, speed: s.rate }, { signal, onStart: playing });
     try {
-      if (choice.engine !== "tiny" || !engines[lang]) {
+      if (choice.engine !== "tiny" || !engine) {
         await mac();
       } else {
-        const key = [lang, choice.voice, s.rate, text].join("\0");
+        const key = [lang, voice, s.rate, text].join("\0");
         const saved = cache.get(key);
         if (saved) {
           saved.forEach(([audio, rate]) => player.enqueue(audio, rate, playing));
         } else {
           const clip = [];
           try {
-            await engines[lang].read(text, { voice: choice.voice, speed: s.rate }, {
+            await engine.read(text, { voice, speed: s.rate }, {
               signal,
               play: (audio, rate) => {
                 clip.push([audio, rate]);
@@ -591,6 +610,31 @@ function settingsCard(React, { ui, speaker, getSettings, setSettings, engines, m
       ...options.map((o) => h("option", { key: o.id, value: o.id }, o.label))
     );
   };
+  const segmented = (label, value, options, onChange) => h(
+    "div",
+    { "data-buzz-ui": "", className: "buzz-tabs", "data-variant": "segmented", "data-size": "sm" },
+    h(
+      "div",
+      { className: "buzz-tabs-list", role: "radiogroup", "aria-label": label },
+      ...options.map((o) => {
+        const on = o.id === value;
+        return h(
+          "button",
+          {
+            key: o.id,
+            type: "button",
+            role: "radio",
+            "aria-checked": on,
+            className: "buzz-tabs-tab",
+            "data-selected": on ? "" : void 0,
+            onClick: () => onChange(o.id),
+            style: on ? { background: "var(--surface-control-selected)", boxShadow: "var(--shadow-xs)", whiteSpace: "nowrap" } : { whiteSpace: "nowrap" }
+          },
+          o.label
+        );
+      })
+    )
+  );
   const toggle = (label, checked, onChange) => ui?.Switch ? h(ui.Switch, { "aria-label": label, checked, onCheckedChange: onChange }) : h("input", { type: "checkbox", "aria-label": label, checked, onChange: (e) => onChange(e.target.checked) });
   return function VoiceSettings() {
     const [s, setS] = React.useState(getSettings);
@@ -638,8 +682,12 @@ function settingsCard(React, { ui, speaker, getSettings, setSettings, engines, m
       checking: "Checking\u2026",
       error: `Couldn't start: ${english.message}`
     }[english.state];
-    const language = (lang, title, tinyLabel, voices, status, sample, extraRow) => {
+    const best = s.quality === "best";
+    const language = (lang, title, fastLabel, fastVoices, fastStatus, sample, extraRow) => {
       const tiny = s[lang].engine === "tiny";
+      const status = best ? serverStatus : fastStatus;
+      const voices = best ? BEST_VOICES[lang] : fastVoices;
+      const voiceKey = best ? "best" : "voice";
       return group(
         title,
         row(
@@ -649,20 +697,20 @@ function settingsCard(React, { ui, speaker, getSettings, setSettings, engines, m
             `${title} engine`,
             s[lang].engine,
             [
-              { id: "tiny", label: tinyLabel },
+              { id: "tiny", label: best ? "Kokoro \xB7 server" : fastLabel },
               { id: "mac", label: "Mac voices" }
             ],
             (engine) => setLang(lang, { engine })
           ),
           "engine"
         ),
-        tiny ? row("Voice", null, choice(`${title} voice`, s[lang].voice, voices, (voice) => setLang(lang, { voice })), "voice") : row(
+        tiny ? row("Voice", null, choice(`${title} voice`, s[lang][voiceKey], voices, (v) => setLang(lang, { [voiceKey]: v })), "voice") : row(
           "Voice",
           "Better voices: System Settings \u2192 Accessibility \u2192 Spoken Content \u2192 Manage Voices.",
           choice(`${title} Mac voice`, s[lang].macVoice, macOptions(lang), (macVoice) => setLang(lang, { macVoice })),
           "mac-voice"
         ),
-        tiny ? extraRow : null,
+        tiny && !best ? extraRow : null,
         row(
           "Try it",
           null,
@@ -675,6 +723,18 @@ function settingsCard(React, { ui, speaker, getSettings, setSettings, engines, m
       "section",
       { "aria-label": "Voice settings", className: "grid", style: { gap: "var(--space-section-gap, 24px)" } },
       header("Voice", "Read messages aloud. Hover a message and press the speaker, or pick Read aloud in its menu."),
+      group(
+        "Quality",
+        row(
+          "Voices",
+          best ? "Kokoro, made by the voice server for both languages. Clearer, but reading starts a few seconds later." : "Tiny Voca. Reading starts at once; English is made on this Mac.",
+          segmented("Voice quality", s.quality, [
+            { id: "fast", label: "Fastest" },
+            { id: "best", label: "Best quality" }
+          ], (quality2) => change({ ...s, quality: quality2 })),
+          "quality"
+        )
+      ),
       language(
         "fr",
         "French",
@@ -706,7 +766,7 @@ function settingsCard(React, { ui, speaker, getSettings, setSettings, engines, m
           "speed"
         ),
         row(
-          "Use Mac voices when Tiny Voca can't play",
+          "Use Mac voices when the voice can't play",
           "For example when the voice server is out of reach.",
           toggle("Use Mac voices as a fallback", s.fallback, (fallback) => change({ ...s, fallback })),
           "fallback"
@@ -716,7 +776,7 @@ function settingsCard(React, { ui, speaker, getSettings, setSettings, engines, m
       h(
         "p",
         { className: "text-caption text-subtle m-0" },
-        "Recent clips stay in memory so a replay starts at once; nothing is written to disk except the English voice model."
+        "Recent clips stay in memory so a replay starts at once; nothing is written to disk except the Fastest English voice model."
       )
     );
   };
@@ -738,8 +798,10 @@ function apply(ctx) {
   };
   const request = (options) => ctx.host.request(options);
   const model = englishModelLoader(ctx.host.requestBytes ? (options) => ctx.host.requestBytes(options) : void 0);
+  const server = serverEngine(request);
   const engines = {
-    fr: serverEngine(request),
+    fr: server,
+    best: server,
     en: localEngine({ workerSource: WORKER_SOURCE, loadModel: () => model.load() }),
     mac: macEngine(synth)
   };

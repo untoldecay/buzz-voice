@@ -1,16 +1,20 @@
-"""Voice server: French and English text to speech with tiny-voca.
+"""Voice server: French and English text to speech, fast (tiny-voca) or better (Kokoro).
 
-French: ymelka/tiny-voca-french (PyTorch, eSpeak NG). English: tiny-voca's plain-JS engine, the one
-the plugin runs on the Mac, in a node helper (english.mjs).
+Fast, French: ymelka/tiny-voca-french (PyTorch, eSpeak NG). Fast, English: tiny-voca's plain-JS engine,
+the one the plugin runs on the Mac, in a node helper (english.mjs). Better: Kokoro-82M (ONNX, eSpeak NG),
+about two times faster than real time on two threads.
 
 POST /v1/speak  {"text": "...", "voice": "F1", "speed": 1.0}  -> {"format": "wav", "audio": base64,
                                                                   "lang": "fr", "voice": "F1"}
                 (JSON, as Buzz plugins read POST answers as text; WAV is 16-bit, 24 kHz)
                 The text is cleaned of Markdown and links. A voice picks its language (French:
-                F1 M1 GF2 NM SW; English: F2 M2). With no voice, or "auto", the language is guessed
-                from the text; "voice_fr" / "voice_en" then pick each language's voice.
+                F1 M1 GF2 NM SW ff_siwis; English: F2 M2 af_heart af_bella bf_emma am_michael
+                am_fenrir). With no voice, or "auto", the language is guessed from the text;
+                "voice_fr" / "voice_en" then pick each language's voice, and "quality": "best"
+                makes Kokoro's voices the defaults.
 GET  /v1/voices                                              -> {"voices": [...], "default": "...",
-                                                                 "english": {"voices", "default"}}
+                                                                 "english": {"voices", "default"},
+                                                                 "kokoro": {"fr", "en", "default"}}
 GET  /v1/models/tiny-voca-js.gguf                            -> the English model the plugin runs itself
 GET  /healthz
 
@@ -32,12 +36,15 @@ from collections import defaultdict, deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import numpy as np
+import onnxruntime
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # text_rules, under python -I
 
 from tiny_voca.infer import load_model, speak_text
 from tiny_voca.text import NothingToPronounce
+from kokoro_onnx import Kokoro
 
 from text_rules import clean_text, detect_lang
 
@@ -52,9 +59,16 @@ MAX_WAITING = int(os.environ.get("VOICE_MAX_WAITING", "6"))
 DEFAULT_VOICE = os.environ.get("VOICE_DEFAULT", "F1")
 DEFAULT_ENGLISH = os.environ.get("VOICE_DEFAULT_ENGLISH", "F2")
 NODE = os.environ.get("VOICE_NODE", "node")
+KOKORO_MODEL = os.environ.get("VOICE_KOKORO_MODEL", "/app/code/models/kokoro-v1.0.onnx")
+KOKORO_VOICES = os.environ.get("VOICE_KOKORO_VOICES", "/app/code/models/voices-v1.0.bin")
+# Kokoro's voices we offer, with the eSpeak language each speaks: its best graded ones.
+KOKORO = {"ff_siwis": "fr-fr", "af_heart": "en-us", "af_bella": "en-us", "bf_emma": "en-gb",
+          "am_michael": "en-us", "am_fenrir": "en-us"}
+KOKORO_DEFAULT = {"fr": "ff_siwis", "en": "af_heart"}
 HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "english.mjs")
 
-torch.set_num_threads(int(os.environ.get("VOICE_THREADS", "2")))
+THREADS = int(os.environ.get("VOICE_THREADS", "2"))
+torch.set_num_threads(THREADS)
 model = load_model(MODEL)
 VOICES = list(model.config.speakers)
 RATE = int(model.config.sample_rate)
@@ -140,21 +154,63 @@ class English:
 english = English()
 ENGLISH_VOICES = english.voices
 
+
+class Better:
+    """Kokoro, for the voices in KOKORO. One request at a time."""
+
+    def __init__(self):
+        options = onnxruntime.SessionOptions()
+        options.intra_op_num_threads = THREADS
+        options.enable_cpu_mem_arena = False  # the arena kept every batch shape's memory: 1.7 GB after a long text
+        session = onnxruntime.InferenceSession(KOKORO_MODEL, options, providers=["CPUExecutionProvider"])
+        self.kokoro = Kokoro.from_session(session, KOKORO_VOICES)
+        self.lock = threading.Lock()
+
+    def synthesize(self, text, voice, speed):
+        with self.lock:
+            audio, rate = self.kokoro.create(text, voice=voice, speed=speed, lang=KOKORO[voice])
+        if not len(audio):
+            raise NothingToPronounce("nothing to pronounce")
+        pcm = (np.clip(audio, -1, 1) * 32767).round().astype(np.int16).tobytes()
+        out = io.BytesIO()
+        with wave.open(out, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(int(rate))
+            w.writeframes(pcm)
+        return out.getvalue()
+
+
+better = Better()
+LANG_VOICES = {
+    "fr": VOICES + [v for v, l in KOKORO.items() if l.startswith("fr")],
+    "en": ENGLISH_VOICES + [v for v, l in KOKORO.items() if l.startswith("en")],
+}
+
+
 def choose(body, text):
     """(lang, voice, error) from the request: a voice picks its language, else the text does."""
     voice = str(body.get("voice") or "auto")
-    if voice in VOICES:
-        return "fr", voice, None
-    if voice in ENGLISH_VOICES:
-        return "en", voice, None
+    for lang, voices in LANG_VOICES.items():
+        if voice in voices:
+            return lang, voice, None
     if voice != "auto":
-        return None, None, f"voice must be auto or one of {VOICES + ENGLISH_VOICES}"
+        return None, None, f"voice must be auto or one of {LANG_VOICES['fr'] + LANG_VOICES['en']}"
     lang = body.get("lang") if body.get("lang") in ("fr", "en") else detect_lang(text)
-    voices, default = (VOICES, DEFAULT_VOICE) if lang == "fr" else (ENGLISH_VOICES, DEFAULT_ENGLISH)
+    if body.get("quality") == "best":
+        default = KOKORO_DEFAULT[lang]
+    else:
+        default = DEFAULT_VOICE if lang == "fr" else DEFAULT_ENGLISH
     picked = str(body.get(f"voice_{lang}") or default)
-    if picked not in voices:
-        return None, None, f"voice_{lang} must be one of {voices}"
+    if picked not in LANG_VOICES[lang]:
+        return None, None, f"voice_{lang} must be one of {LANG_VOICES[lang]}"
     return lang, picked, None
+
+
+def speak(text, lang, voice, speed):
+    if voice in KOKORO:
+        return better.synthesize(text, voice, speed)
+    return synthesize(text, voice, speed) if lang == "fr" else english.synthesize(text, voice, speed)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -189,7 +245,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(HTTPStatus.OK, b'{"ok":true}')
         if self.path == "/v1/voices":
             return self.send(HTTPStatus.OK, json.dumps({"voices": VOICES, "default": DEFAULT_VOICE, "language": "fr",
-                                                        "english": {"voices": ENGLISH_VOICES, "default": DEFAULT_ENGLISH}}).encode())
+                                                        "english": {"voices": ENGLISH_VOICES, "default": DEFAULT_ENGLISH},
+                                                        "kokoro": {"fr": LANG_VOICES["fr"][len(VOICES):],
+                                                                   "en": LANG_VOICES["en"][len(ENGLISH_VOICES):],
+                                                                   "default": KOKORO_DEFAULT}}).encode())
         if self.path == "/v1/models/tiny-voca-js.gguf" and os.path.exists(ENGLISH):
             if not allowed(("model", self.client()), MODEL_PER_HOUR, 3600):
                 return self.error(HTTPStatus.TOO_MANY_REQUESTS, "the English model was just downloaded, try later")
@@ -212,7 +271,7 @@ class Handler(BaseHTTPRequestHandler):
             raw = str(body.get("text", "")).strip()
             speed = float(body.get("speed", 1.0))
         except (ValueError, TypeError, AttributeError):
-            return self.error(HTTPStatus.BAD_REQUEST, "expected JSON {text, voice, speed}")
+            return self.error(HTTPStatus.BAD_REQUEST, "expected JSON {text, voice, speed, quality}")
         if not raw or len(raw) > MAX_CHARS:
             return self.error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"send 1 to {MAX_CHARS} characters")
         text = clean_text(raw)
@@ -221,13 +280,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(HTTPStatus.BAD_REQUEST, problem)
         if lang == "fr":
             text = re.sub(r"\blink\b", "lien", text)
-        if not text:
+        if not re.search(r"\w", text):  # emoji or punctuation only: Kokoro would make a noise of it
             return self.error(HTTPStatus.UNPROCESSABLE_ENTITY, "nothing to pronounce")
         speed = min(max(speed, 0.5), 2.0)
         if not waiting.acquire(blocking=False):
             return self.error(HTTPStatus.SERVICE_UNAVAILABLE, "busy, try again")
         try:
-            audio = synthesize(text, voice, speed) if lang == "fr" else english.synthesize(text, voice, speed)
+            audio = speak(text, lang, voice, speed)
         except NothingToPronounce:
             return self.error(HTTPStatus.UNPROCESSABLE_ENTITY, "nothing to pronounce")
         except Exception as e:  # noqa: BLE001 - one bad text must not stop the server
@@ -241,5 +300,6 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     synthesize("Prêt.", DEFAULT_VOICE if DEFAULT_VOICE in VOICES else VOICES[0], 1.0)  # warm up
     english.synthesize("Ready.", DEFAULT_ENGLISH, 1.0)
-    print(f"voice server on :{PORT}, voices {VOICES} and {ENGLISH_VOICES}", flush=True)
+    better.synthesize("Ready.", KOKORO_DEFAULT["en"], 1.0)
+    print(f"voice server on :{PORT}, voices {LANG_VOICES['fr']} and {LANG_VOICES['en']}", flush=True)
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

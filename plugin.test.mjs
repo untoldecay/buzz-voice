@@ -88,6 +88,14 @@ test("server engine posts each piece and plays what comes back", async () => {
   assert.deepEqual(JSON.parse(calls[0].body), { text: "Bonjour à tous. Rien. Au revoir.", voice: "M1", speed: 1.1 });
   assert.deepEqual(played, [[2, 24000]]);
 
+  calls.length = 0;
+  const long = "Voici le point de la semaine sur le relais. " + "Les agents ont répondu à toutes les demandes. ".repeat(6);
+  await fr.read(long, { voice: "ff_siwis", speed: 1 }, { play() {}, signal: new AbortController().signal });
+  const sent = calls.map((c) => JSON.parse(c.body).text);
+  assert.ok(sent[0].length <= 90, "a short first piece, so reading starts sooner");
+  assert.ok(sent.length >= 3);
+  assert.equal(sent.join(" "), long.trim());
+
   const down = serverEngine(async () => ({ status: 503, body: '{"error":"busy, try again"}' }));
   await assert.rejects(down.read("Salut.", {}, { play() {}, signal: new AbortController().signal }), /busy/);
 });
@@ -141,6 +149,31 @@ test("speaker: Stop ends the reading at once and a late engine changes nothing",
   await running;
   assert.deepEqual(ended, ["m1"]);
   assert.ok(player.stopped >= 1);
+});
+
+test("speaker: Best quality reads both languages through the server's Kokoro voices", async () => {
+  const calls = [];
+  const engines = {
+    fr: { async read() { throw new Error("Fastest French used"); } },
+    en: { async read() { throw new Error("Fastest English used"); } },
+    best: { async read(text, opts, { play }) { calls.push(opts.voice); play(new Float32Array(4), 24000); } },
+    mac: { async read() { throw new Error("Mac used"); } },
+  };
+  const s = normalizeSettings({ quality: "best", en: { best: "bf_emma" } });
+  const sp = createSpeaker({ engines, player: fakePlayer(), settings: () => s });
+  await sp.speak("m1", "Bonjour, le serveur est prêt et ça marche.");
+  await sp.speak("m2", "The build is green and the deploy is live.");
+  assert.deepEqual(calls, ["ff_siwis", "bf_emma"]);
+  assert.equal(sp.lastError(), "");
+});
+
+test("settings: quality is fast unless saved as best; older settings get the best voices", () => {
+  assert.equal(normalizeSettings({}).quality, "fast");
+  assert.equal(normalizeSettings({ quality: "loud" }).quality, "fast");
+  const old = normalizeSettings({ fr: { engine: "tiny", voice: "SW", macVoice: "" } });
+  assert.equal(old.fr.voice, "SW");
+  assert.equal(old.fr.best, "ff_siwis");
+  assert.equal(old.en.best, "af_heart");
 });
 
 test("settings from v0.1 keep their Mac voices", () => {
@@ -210,6 +243,7 @@ test("built plugin: registers its action and settings card", () => {
     walk(n.c);
   };
   walk(page);
-  for (const want of ["Voice", "French", "English", "Playback", "Engine", "Speed"]) assert.ok(texts.includes(want), want);
+  for (const want of ["Voice", "Quality", "Fastest", "Best quality", "French", "English", "Playback", "Engine", "Speed"])
+    assert.ok(texts.includes(want), want);
   assert.equal(page.p["aria-label"], "Voice settings");
 });
