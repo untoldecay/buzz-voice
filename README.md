@@ -21,7 +21,7 @@ In Buzz 1.0: **Settings → Plugins → Manage plugins → Add → Add from Git*
 
 ## On a phone
 
-The voice server also reads text sent by an iPhone Shortcut: copy a message's text, then POST `{"text": …}` to `https://voice.decaylab.com/v1/speak` with **Get Contents of URL**, take `audio` with **Get Dictionary Value**, **Base64 Encode** in Decode mode, **Set Name** `voice.wav` and **Play Sound**. The server guesses French or English. Add `"quality": "best"` for Kokoro's voices, or pick one with `voice_fr` / `voice_en`.
+The voice server also reads text sent by an iPhone Shortcut: copy a message's text, then POST `{"text": …}` to `https://voice.decaylab.com/v1/speak` with **Get Contents of URL**, take `audio` with **Get Dictionary Value**, **Base64 Encode** in Decode mode, **Set Name** `voice.wav` and **Play Sound**. The server guesses French or English. Add `"quality": "best"` for Kokoro's voices, or pick one with `voice_fr` / `voice_en`. A long text can take a minute or two: the server starts its answer after 20 s and sends a space every 10 s, so the Shortcut keeps waiting.
 
 ## Develop
 

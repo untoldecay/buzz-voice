@@ -21,6 +21,8 @@ GET  /healthz
 Audio is made on request and never stored; texts are not logged. Limits: text
 length, requests per minute per address and in all, English model downloads per
 hour per address, and a short queue (one synthesis at a time, the model is small).
+A text that takes more than 20 s gets its 200 answer at once, then a space every 10 s until
+the JSON, so iPhone Shortcuts (which give up after 60 s of silence) keep waiting.
 """
 import base64
 import io
@@ -56,6 +58,10 @@ PER_MINUTE = int(os.environ.get("VOICE_PER_MINUTE", "60"))
 ALL_PER_MINUTE = int(os.environ.get("VOICE_ALL_PER_MINUTE", "600"))
 MODEL_PER_HOUR = int(os.environ.get("VOICE_MODEL_PER_HOUR", "6"))
 MAX_WAITING = int(os.environ.get("VOICE_MAX_WAITING", "6"))
+# A long text takes minutes, and iPhone Shortcuts give up after 60 s without a byte: past
+# KEEPALIVE_AFTER seconds the answer starts, and a space goes out every KEEPALIVE_EVERY seconds.
+KEEPALIVE_AFTER = float(os.environ.get("VOICE_KEEPALIVE_AFTER", "20"))
+KEEPALIVE_EVERY = float(os.environ.get("VOICE_KEEPALIVE_EVERY", "10"))
 DEFAULT_VOICE = os.environ.get("VOICE_DEFAULT", "F1")
 DEFAULT_ENGLISH = os.environ.get("VOICE_DEFAULT_ENGLISH", "F2")
 NODE = os.environ.get("VOICE_NODE", "node")
@@ -285,17 +291,45 @@ class Handler(BaseHTTPRequestHandler):
         speed = min(max(speed, 0.5), 2.0)
         if not waiting.acquire(blocking=False):
             return self.error(HTTPStatus.SERVICE_UNAVAILABLE, "busy, try again")
-        try:
-            audio = speak(text, lang, voice, speed)
-        except NothingToPronounce:
-            return self.error(HTTPStatus.UNPROCESSABLE_ENTITY, "nothing to pronounce")
-        except Exception as e:  # noqa: BLE001 - one bad text must not stop the server
-            return self.error(HTTPStatus.INTERNAL_SERVER_ERROR, type(e).__name__)
-        finally:
-            waiting.release()
-        self.send(HTTPStatus.OK, json.dumps({"format": "wav", "audio": base64.b64encode(audio).decode(),
-                                             "lang": lang, "voice": voice}).encode())
+        result = {}
 
+        def work():
+            try:
+                result["body"] = json.dumps({"format": "wav", "audio": base64.b64encode(speak(text, lang, voice, speed)).decode(),
+                                             "lang": lang, "voice": voice}).encode()
+            except NothingToPronounce:
+                result["error"] = (HTTPStatus.UNPROCESSABLE_ENTITY, "nothing to pronounce")
+            except Exception as e:  # noqa: BLE001 - one bad text must not stop the server
+                result["error"] = (HTTPStatus.INTERNAL_SERVER_ERROR, type(e).__name__)
+            finally:
+                waiting.release()
+
+        worker = threading.Thread(target=work, daemon=True)
+        worker.start()
+        worker.join(KEEPALIVE_AFTER)
+        if not worker.is_alive():
+            if "error" in result:
+                return self.error(*result["error"])
+            return self.send(HTTPStatus.OK, result["body"])
+        # Still working: answer 200 now and keep the line busy with spaces (JSON allows them before
+        # the object). An error found later can only go in the body: {"error": ..., "status": ...}.
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")  # nginx must pass the spaces on at once
+        self.end_headers()
+        try:
+            while worker.is_alive():
+                self.wfile.write(b" ")
+                self.wfile.flush()
+                worker.join(KEEPALIVE_EVERY)
+            if "error" in result:
+                status, message = result["error"]
+                self.wfile.write(json.dumps({"error": message, "status": int(status)}).encode())
+            else:
+                self.wfile.write(result["body"])
+        except OSError:  # the caller left
+            pass
 
 if __name__ == "__main__":
     synthesize("Prêt.", DEFAULT_VOICE if DEFAULT_VOICE in VOICES else VOICES[0], 1.0)  # warm up
