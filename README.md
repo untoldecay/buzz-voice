@@ -37,6 +37,9 @@ checked by sha256, and kept in IndexedDB.
 - Buzz gives an agent only its owner's microphone, so each person who wants their words written down runs their
   own Scribe. With Times on (Settings → Scribe), each line starts with the time the sentence began, so lines from
   several people can be put back in order.
+- Scribe is also a speech provider (Settings → Speech to text → "Scribe (on this computer)"): it answers Buzz's
+  WebRTC offer itself, with a loopback peer whose microphone track feeds TinyASR, and speaks the few OpenAI Realtime
+  transcription events Buzz reads on the `oai-events` channel. In Buzz 1.0.23 only "Try it" and Voice Jump use it.
 - Source: `scribe/src`. `scribe/asr` is the small C-ABI wrapper over TinyASR; `sh scribe/asr/build.sh` rebuilds
   `scribe/vendor/*.wasm` offline in a hardened container. `npm run build` inlines the worker and both wasm builds
   (relaxed SIMD when the WebView has it) into `scribe-plugin/plugin.js`.

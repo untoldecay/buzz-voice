@@ -193,3 +193,30 @@ test("end to end: a huddle seat posts what its owner said", { skip: !process.env
   console.log("posted:", posted.map(([, t]) => t));
   assert.ok(hits / expected.length > 0.8, `heard ${hits} of ${expected.length} words`);
 });
+
+test("dictation: partials become appended deltas, commits and finals complete items", async () => {
+  const { createItems } = await import("./src/speech.js");
+  const events = [];
+  const items = createItems((e) => events.push(e));
+  items.partial("Bonjour");
+  items.partial("Bonjour à tous");
+  items.commit(); // Buzz commits after a pause in new text
+  items.partial("Bonjour à tous, comment");
+  items.partial("Bonjour à tous, comment ça va"); // same recognizer sentence, new item
+  items.final("Bonjour à tous, comment ça va ?");
+  items.commit(); // nothing new
+  items.final("Merci."); // a final with no partial before it
+  const short = events.map((e) => [e.type.split(".").pop(), e.item_id, e.delta ?? e.transcript ?? e.error?.code]);
+  assert.deepEqual(short, [
+    ["delta", "scribe_1", "Bonjour"],
+    ["delta", "scribe_1", " à tous"],
+    ["committed", "scribe_1", undefined],
+    ["completed", "scribe_1", "Bonjour à tous"],
+    ["delta", "scribe_2", "comment"],
+    ["delta", "scribe_2", " ça va"],
+    ["completed", "scribe_2", "comment ça va ?"],
+    ["error", undefined, "input_audio_buffer_commit_empty"],
+    ["delta", "scribe_3", "Merci."],
+    ["completed", "scribe_3", "Merci."],
+  ]);
+});

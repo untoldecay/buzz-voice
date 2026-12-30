@@ -5,14 +5,16 @@
 // each finished sentence in the huddle's channel. Speech to text runs on this
 // computer: our own wasm build of TinyASR (github.com/dkaraush/tinyasr), in a
 // Web Worker. Its models are downloaded once from voice.decaylab.com. Each
-// person who wants their words written down runs their own Scribe. Built into
+// person who wants their words written down runs their own Scribe. Scribe is
+// also a speech provider (Settings → Speech to text), on this computer. Built into
 // scribe-plugin/plugin.js by build.mjs.
 
 import { createModelStore } from "./models.js";
 import { createClock, createRecognizer, formatLine } from "./recognizer.js";
+import { speechProvider } from "./speech.js";
 import { settingsCard } from "./ui.js";
 
-export const inject = ["react", "agents", "settingsCards", "host"];
+export const inject = ["react", "agents", "settingsCards", "host", "speech"];
 
 /* global __ASR_WORKER__, __ASR_WASM__, __ASR_WASM_RELAXED__ */
 const WORKER_SOURCE = typeof __ASR_WORKER__ === "string" ? __ASR_WORKER__ : "";
@@ -79,7 +81,29 @@ export function apply(ctx) {
     }
     refresh();
   };
-  ctx.effect?.(() => () => recognizer.dispose());
+  // Dictation (Settings → Speech to text) gets a recognizer of its own, so it works during a huddle too.
+  const dictation = createRecognizer({ workerSource: WORKER_SOURCE, wasm: wasmBytes, models });
+  ctx.effect?.(() => () => {
+    recognizer.dispose();
+    dictation.dispose();
+  });
+  const subscribeReady = (l) => {
+    readyListeners.add(l);
+    const off = models.subscribe(l);
+    return () => {
+      readyListeners.delete(l);
+      off();
+    };
+  };
+  ctx.speech?.registerProvider?.(
+    speechProvider({
+      recognizer: dictation,
+      getLang: () => settings.lang,
+      isReady: () => ready,
+      isLoading: () => models.progress().state === "downloading",
+      subscribeReady,
+    }),
+  );
 
   ctx.agents.register({
     id: "scribe",
@@ -145,10 +169,7 @@ export function apply(ctx) {
       getSettings: () => settings,
       setSettings,
       ready: () => ready,
-      subscribeReady: (l) => {
-        readyListeners.add(l);
-        return () => readyListeners.delete(l);
-      },
+      subscribeReady,
       download: () => models.ensure(settings.lang).then(refresh),
     }),
   });

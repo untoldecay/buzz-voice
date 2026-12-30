@@ -194,12 +194,13 @@ function createRecognizer({ workerSource, wasm, models }) {
     })();
     return loading;
   }
-  function start(lang, { onFinal, onError }) {
+  function start(lang, { onFinal, onPartial, onError }) {
     if (!worker) throw new Error("the recognizer is not ready");
     let stopped;
     const current = {
       handle(data) {
         if (data.type === "final" && data.text?.trim()) onFinal(data);
+        else if (data.type === "partial") onPartial?.(data.text);
         else if (data.type === "stopped") stopped?.();
         else if (data.type === "error") {
           if (data.fatal) dispose();
@@ -259,6 +260,199 @@ function formatLine(text, ms, withTime) {
   const d = new Date(ms);
   const two = (n) => String(n).padStart(2, "0");
   return `[${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}] ${text.trim()}`;
+}
+
+// scribe/src/speech.js
+var WORKLET = `class ScribePcm extends AudioWorkletProcessor {
+  process(inputs) {
+    const channel = inputs[0] && inputs[0][0];
+    if (channel) this.port.postMessage(channel.slice(0));
+    return true;
+  }
+}
+registerProcessor("scribe-pcm", ScribePcm);`;
+var FRAME = 960;
+function createItems(send) {
+  let n = 0;
+  let item = `scribe_${++n}`;
+  let base = "";
+  let sent = "";
+  const next = () => {
+    item = `scribe_${++n}`;
+    sent = "";
+  };
+  return {
+    partial(text) {
+      if (!text.startsWith(base)) return;
+      let current = text.slice(base.length);
+      if (!sent && base) {
+        const lead = current.match(/^[\s,;:]*/)[0];
+        if (lead.length === current.length) return;
+        base += lead;
+        current = current.slice(lead.length);
+      }
+      if (current.startsWith(sent) && current.length > sent.length) {
+        send({ type: "conversation.item.input_audio_transcription.delta", item_id: item, delta: current.slice(sent.length) });
+        sent = current;
+      }
+    },
+    final(text) {
+      const rest = (text.startsWith(base) ? text.slice(base.length) : base ? "" : text).replace(/^[\s,;:]+/, "");
+      if (rest.trim()) {
+        if (!sent) send({ type: "conversation.item.input_audio_transcription.delta", item_id: item, delta: rest });
+        send({ type: "conversation.item.input_audio_transcription.completed", item_id: item, transcript: rest.trim() });
+        next();
+      }
+      base = "";
+    },
+    commit() {
+      if (!sent.trim()) {
+        send({ type: "error", error: { type: "invalid_request_error", code: "input_audio_buffer_commit_empty" } });
+        return;
+      }
+      send({ type: "input_audio_buffer.committed", item_id: item });
+      send({ type: "conversation.item.input_audio_transcription.completed", item_id: item, transcript: sent.trim() });
+      base += sent;
+      next();
+    }
+  };
+}
+function iceGathered(pc, ms) {
+  if (pc.iceGatheringState === "complete") return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, ms);
+    function done() {
+      clearTimeout(timer);
+      pc.removeEventListener("icegatheringstatechange", check);
+      resolve();
+    }
+    function check() {
+      if (pc.iceGatheringState === "complete") done();
+    }
+    pc.addEventListener("icegatheringstatechange", check);
+  });
+}
+async function pump(track, onFrame) {
+  const stream = new MediaStream([track]);
+  const element = globalThis.document?.createElement?.("audio");
+  if (element) {
+    element.muted = true;
+    element.srcObject = stream;
+    element.play?.().catch(() => {
+    });
+  }
+  const audio = new AudioContext({ sampleRate: 48e3 });
+  const source = audio.createMediaStreamSource(stream);
+  let pending = new Float32Array(FRAME);
+  let fill = 0;
+  const take = (samples) => {
+    let i = 0;
+    while (i < samples.length) {
+      const n = Math.min(FRAME - fill, samples.length - i);
+      pending.set(samples.subarray(i, i + n), fill);
+      fill += n;
+      i += n;
+      if (fill === FRAME) {
+        onFrame(pending);
+        pending = new Float32Array(FRAME);
+        fill = 0;
+      }
+    }
+  };
+  let node;
+  if (audio.audioWorklet) {
+    const url = URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" }));
+    try {
+      await audio.audioWorklet.addModule(url);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    node = new AudioWorkletNode(audio, "scribe-pcm");
+    node.port.onmessage = ({ data }) => take(data);
+  } else {
+    node = audio.createScriptProcessor(4096, 1, 1);
+    node.onaudioprocess = (event) => take(event.inputBuffer.getChannelData(0));
+  }
+  source.connect(node);
+  const mute = audio.createGain();
+  mute.gain.value = 0;
+  node.connect(mute).connect(audio.destination);
+  await audio.resume?.();
+  return () => {
+    node.port && (node.port.onmessage = null);
+    source.disconnect();
+    audio.close().catch(() => {
+    });
+    if (element) element.srcObject = null;
+  };
+}
+function speechProvider({ recognizer, getLang, isReady, isLoading, subscribeReady }) {
+  return {
+    id: "tinyasr",
+    label: "Scribe (on this computer)",
+    description: "TinyASR, French or English. Your voice never leaves this computer.",
+    order: 50,
+    status: () => isReady() ? "ready" : isLoading() ? "checking" : "needs-setup",
+    subscribe: subscribeReady,
+    async connect({ offer }, { signal }) {
+      if (typeof RTCPeerConnection !== "function") return { outcome: "failed", reason: "unavailable" };
+      if (!isReady()) return { outcome: "failed", reason: "unavailable" };
+      const lang = getLang();
+      try {
+        await recognizer.prepare(lang);
+      } catch {
+        return { outcome: "failed", reason: "service_error" };
+      }
+      if (signal.aborted) return { outcome: "failed", reason: "timeout" };
+      const pc = new RTCPeerConnection();
+      let channel;
+      let session;
+      let stopPump;
+      const send = (event) => channel?.readyState === "open" && channel.send(JSON.stringify(event));
+      const items = createItems(send);
+      const close = () => {
+        stopPump?.();
+        session?.stop(0);
+        try {
+          pc.close();
+        } catch {
+        }
+      };
+      signal.addEventListener("abort", close, { once: true });
+      pc.ondatachannel = ({ channel: opened }) => {
+        channel = opened;
+        channel.onmessage = ({ data }) => {
+          let event;
+          try {
+            event = JSON.parse(data);
+          } catch {
+            return;
+          }
+          if (event.type === "input_audio_buffer.commit") items.commit();
+        };
+        channel.onclose = close;
+      };
+      pc.ontrack = ({ track }) => {
+        session = recognizer.start(lang, {
+          onPartial: (text) => items.partial(text),
+          onFinal: ({ text }) => items.final(text),
+          onError: () => {
+            send({ type: "conversation.item.input_audio_transcription.failed", item_id: "scribe", error: { message: "the recognizer stopped" } });
+            close();
+          }
+        });
+        pump(track, (frame) => session.push(frame)).then((stop) => signal.aborted ? stop() : stopPump = stop).catch(() => {
+          send({ type: "error", error: { type: "server_error", code: "audio_unavailable" } });
+          close();
+        });
+      };
+      pc.onconnectionstatechange = () => pc.connectionState === "failed" && close();
+      await pc.setRemoteDescription({ type: "offer", sdp: offer });
+      await pc.setLocalDescription(await pc.createAnswer());
+      await iceGathered(pc, 3e3);
+      return { outcome: "answered", sdp: pc.localDescription.sdp };
+    }
+  };
 }
 
 // scribe/src/ui.js
@@ -388,7 +582,7 @@ function settingsCard(React, { ui, models, getSettings, setSettings, ready, subs
 }
 
 // scribe/src/plugin.js
-var inject = ["react", "agents", "settingsCards", "host"];
+var inject = ["react", "agents", "settingsCards", "host", "speech"];
 var WORKER_SOURCE = true ? `// asr-worker.js (Scribe) \u2014 live speech recognition with our own wasm32 build of TinyASR (scribe-asr.wasm). Plain JS, no deps.
 //
 // Runs two ways:
@@ -732,7 +926,28 @@ function apply(ctx) {
     }
     refresh();
   };
-  ctx.effect?.(() => () => recognizer.dispose());
+  const dictation = createRecognizer({ workerSource: WORKER_SOURCE, wasm: wasmBytes, models });
+  ctx.effect?.(() => () => {
+    recognizer.dispose();
+    dictation.dispose();
+  });
+  const subscribeReady = (l) => {
+    readyListeners.add(l);
+    const off = models.subscribe(l);
+    return () => {
+      readyListeners.delete(l);
+      off();
+    };
+  };
+  ctx.speech?.registerProvider?.(
+    speechProvider({
+      recognizer: dictation,
+      getLang: () => settings.lang,
+      isReady: () => ready,
+      isLoading: () => models.progress().state === "downloading",
+      subscribeReady
+    })
+  );
   ctx.agents.register({
     id: "scribe",
     title: "Scribe",
@@ -789,10 +1004,7 @@ function apply(ctx) {
       getSettings: () => settings,
       setSettings,
       ready: () => ready,
-      subscribeReady: (l) => {
-        readyListeners.add(l);
-        return () => readyListeners.delete(l);
-      },
+      subscribeReady,
       download: () => models.ensure(settings.lang).then(refresh)
     })
   });

@@ -58,15 +58,17 @@ export function createRecognizer({ workerSource, wasm, models }) {
 
   /**
    * Starts listening. `onFinal({text, lang, start, end})` gets each finished
-   * sentence (start/end in seconds of audio since this call), `onError(message)`
+   * sentence (start/end in seconds of audio since this call), `onPartial(text)`
+ * the words not final yet (they may still change), `onError(message)`
    * a failure. Returns {push(Float32Array at 48 kHz), stop(waitMs)}.
    */
-  function start(lang, { onFinal, onError }) {
+  function start(lang, { onFinal, onPartial, onError }) {
     if (!worker) throw new Error("the recognizer is not ready");
     let stopped;
     const current = {
       handle(data) {
         if (data.type === "final" && data.text?.trim()) onFinal(data);
+        else if (data.type === "partial") onPartial?.(data.text);
         else if (data.type === "stopped") stopped?.();
         else if (data.type === "error") {
           if (data.fatal) dispose();
