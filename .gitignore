@@ -1,3 +1,5 @@
 node_modules/
 .models/
 __pycache__/
+scribe/asr/.tinyasr/
+scribe/asr/.build/

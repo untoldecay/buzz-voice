@@ -23,6 +23,24 @@ In Buzz 1.0: **Settings → Plugins → Manage plugins → Add → Add from Git*
 
 The voice server also reads text sent by an iPhone Shortcut: copy a message's text, then POST `{"text": …}` to `https://voice.decaylab.com/v1/speak` with **Get Contents of URL**, take `audio` with **Get Dictionary Value**, **Base64 Encode** in Decode mode, **Set Name** `voice.wav` and **Play Sound**. The server guesses French or English. Add `"quality": "best"` for Kokoro's voices, or pick one with `voice_fr` / `voice_en`. A long text can take a minute or two: the server starts its answer after 20 s and sends a space every 10 s, so the Shortcut keeps waiting.
 
+## Scribe: huddle transcripts
+
+`scribe-plugin/` is a second plugin: an agent that writes down what its owner says in a huddle and posts each
+finished sentence in the huddle's channel, in French or English. Speech to text runs on the computer, with our own
+WebAssembly build of [TinyASR](https://github.com/dkaraush/tinyasr) (Apache-2.0, commit `c2e03f2`) in a Web Worker.
+Its models (about 81 MB for both languages) are downloaded once from the voice server in 8 MiB parts, each
+checked by sha256, and kept in IndexedDB.
+
+- Install: Add from Git with this repository and `scribe-plugin` as the folder.
+- Create the agent: Agents → New agent → Custom → harness Scribe. Then start a huddle in its direct messages, or
+  add it to one with Huddle options → Add someone.
+- Buzz gives an agent only its owner's microphone, so each person who wants their words written down runs their
+  own Scribe. With Times on (Settings → Scribe), each line starts with the time the sentence began, so lines from
+  several people can be put back in order.
+- Source: `scribe/src`. `scribe/asr` is the small C-ABI wrapper over TinyASR; `sh scribe/asr/build.sh` rebuilds
+  `scribe/vendor/*.wasm` offline in a hardened container. `npm run build` inlines the worker and both wasm builds
+  (relaxed SIMD when the WebView has it) into `scribe-plugin/plugin.js`.
+
 ## Develop
 
 - `src/`: the plugin (text, audio, engines, speaker, Settings UI). `npm run build` bundles it, with the English worker inlined, into `plugin/plugin.js`, the one file Buzz loads.

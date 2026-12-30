@@ -1,0 +1,9 @@
+{
+  "id": "untoldecay.scribe",
+  "name": "Scribe",
+  "apiVersion": 1,
+  "description": "An agent that writes down what you say in a huddle and posts it in the channel. French and English; speech to text runs on this computer (TinyASR). Its models download once from the voice server.",
+  "host": {
+    "networkOrigins": ["https://voice.decaylab.com"]
+  }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "scribe-asr"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal C ABI over tinyasr for a browser Worker (wasm32-unknown-unknown). No crates besides tinyasr."
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+# Mounted read-only at /src/tinyasr in the build container (pinned commit c2e03f26442ab2e4b9e14c3919a85eede2f86d84).
+# Default features (std): on wasm32-unknown-unknown std brings the allocator and libm; threads stay off (never > 1).
+tinyasr = { path = "/src/tinyasr" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

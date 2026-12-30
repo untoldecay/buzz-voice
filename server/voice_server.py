@@ -16,6 +16,9 @@ GET  /v1/voices                                              -> {"voices": [...]
                                                                  "english": {"voices", "default"},
                                                                  "kokoro": {"fr", "en", "default"}}
 GET  /v1/models/tiny-voca-js.gguf                            -> the English model the plugin runs itself
+GET  /v1/models/tinyasr                                       -> {"part_bytes", "files": {name: {bytes, sha256, parts}}}
+GET  /v1/models/tinyasr/<file>/<n>                           -> part n of a TinyASR model (the Scribe plugin's
+                                                                speech to text runs on the Mac; 8 MiB parts)
 GET  /healthz
 
 Audio is made on request and never stored; texts are not logged. Limits: text
@@ -25,6 +28,7 @@ A text that takes more than 20 s gets its 200 answer at once, then a space every
 the JSON, so iPhone Shortcuts (which give up after 60 s of silence) keep waiting.
 """
 import base64
+import hashlib
 import io
 import json
 import os
@@ -71,6 +75,10 @@ KOKORO_VOICES = os.environ.get("VOICE_KOKORO_VOICES", "/app/code/models/voices-v
 KOKORO = {"ff_siwis": "fr-fr", "af_heart": "en-us", "af_bella": "en-us", "bf_emma": "en-gb",
           "am_michael": "en-us", "am_fenrir": "en-us"}
 KOKORO_DEFAULT = {"fr": "ff_siwis", "en": "af_heart"}
+TINYASR = os.environ.get("VOICE_TINYASR_DIR", "/app/code/models/tinyasr")
+TINYASR_FILES = ("fr-de.tzf", "en-es-it-pt.tzf", "silero_vad.onnx", "tinylid.bin")
+PART_BYTES = 8 * 1024 * 1024  # Buzz plugins download at most 16 MiB in 30 s per request
+PARTS_PER_HOUR = int(os.environ.get("VOICE_PARTS_PER_HOUR", "120"))
 HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "english.mjs")
 
 THREADS = int(os.environ.get("VOICE_THREADS", "2"))
@@ -213,6 +221,25 @@ def choose(body, text):
     return lang, picked, None
 
 
+def tinyasr_index():
+    """The Scribe plugin's speech-to-text models: size and sha256 of each file and of each part."""
+    files = {}
+    for name in TINYASR_FILES:
+        path = os.path.join(TINYASR, name)
+        if not os.path.exists(path):
+            continue
+        whole, parts = hashlib.sha256(), []
+        with open(path, "rb") as f:
+            while chunk := f.read(PART_BYTES):
+                whole.update(chunk)
+                parts.append(hashlib.sha256(chunk).hexdigest())
+        files[name] = {"bytes": os.path.getsize(path), "sha256": whole.hexdigest(), "parts": parts}
+    return {"part_bytes": PART_BYTES, "files": files}
+
+
+TINYASR_INDEX = json.dumps(tinyasr_index()).encode()
+
+
 def speak(text, lang, voice, speed):
     if voice in KOKORO:
         return better.synthesize(text, voice, speed)
@@ -260,6 +287,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.error(HTTPStatus.TOO_MANY_REQUESTS, "the English model was just downloaded, try later")
             with open(ENGLISH, "rb") as f:
                 return self.send(HTTPStatus.OK, f.read(), "application/octet-stream")
+        if self.path == "/v1/models/tinyasr":
+            return self.send(HTTPStatus.OK, TINYASR_INDEX)
+        part = re.fullmatch(r"/v1/models/tinyasr/([a-z0-9_.-]+)/(\d{1,3})", self.path)
+        if part and part[1] in TINYASR_FILES and os.path.exists(os.path.join(TINYASR, part[1])):
+            path, n = os.path.join(TINYASR, part[1]), int(part[2])
+            if n * PART_BYTES < os.path.getsize(path):
+                if not allowed(("part", self.client()), PARTS_PER_HOUR, 3600):
+                    return self.error(HTTPStatus.TOO_MANY_REQUESTS, "too many model downloads, try in an hour")
+                with open(path, "rb") as f:
+                    f.seek(n * PART_BYTES)
+                    return self.send(HTTPStatus.OK, f.read(PART_BYTES), "application/octet-stream")
         self.error(HTTPStatus.NOT_FOUND, "not found")
 
     do_HEAD = do_GET
